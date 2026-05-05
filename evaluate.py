@@ -1,6 +1,6 @@
 import sys
 import os
-sys.path.append(['.','./../'])
+sys.path.extend(['.','./../'])
 os.environ['OMP_NUM_THREADS'] = '16'
 
 import json

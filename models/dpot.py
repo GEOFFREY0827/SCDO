@@ -24,7 +24,7 @@ class AFNO2D(nn.Module):
     hidden_size: channel dimension size
     num_blocks: how many blocks to use in the block diagonal weight matrices (higher => less complexity but less parameters)
     """
-    def __init__(self, width = 32, num_blocks=8, channel_first = False,sparsity_threshold=0.01, modes = 32,hard_thresholding_fraction=1, hidden_size_factor=1, act='gelu'):
+    def __init__(self, width = 32, num_blocks=8, channel_first = False,sparsity_threshold=0.01, modes = 32,hard_thresholding_fraction=1, hidden_size_factor=1, act='gelu', scdo_state_channels=0):
         super().__init__()
         assert width % num_blocks == 0, f"hidden_size {width} should be divisble by num_blocks {num_blocks}"
 
@@ -37,6 +37,11 @@ class AFNO2D(nn.Module):
         self.channel_first = channel_first
         self.modes = modes
         self.hidden_size_factor = hidden_size_factor
+        self.scdo_state_channels = scdo_state_channels
+        self.scdo_active_state_channels = scdo_state_channels
+        self.scdo_enabled = self.scdo_state_channels > 0 and self.scdo_state_channels < self.hidden_size
+        if self.scdo_enabled and self.hidden_size_factor != 1:
+            raise ValueError("SCDO currently requires hidden_size_factor == 1.")
         # self.scale = 0.02
         self.scale = 1 / (self.block_size * self.block_size * self.hidden_size_factor)
 
@@ -46,6 +51,92 @@ class AFNO2D(nn.Module):
         self.b1 = nn.Parameter(self.scale * torch.rand(2, self.num_blocks, self.block_size * self.hidden_size_factor))
         self.w2 = nn.Parameter(self.scale * torch.rand(2, self.num_blocks, self.block_size * self.hidden_size_factor, self.block_size))
         self.b2 = nn.Parameter(self.scale * torch.rand(2, self.num_blocks, self.block_size))
+        # SCDO: hard zero-block + ratio regularizer
+        if self.scdo_enabled:
+            self.register_buffer(
+                "scdo_mask_w1",
+                self._build_scdo_mask(self.block_size, self.block_size * self.hidden_size_factor, self.scdo_state_channels),
+            )
+            self.register_buffer(
+                "scdo_mask_w2",
+                self._build_scdo_mask(self.block_size * self.hidden_size_factor, self.block_size, self.scdo_state_channels),
+            )
+        else:
+            self.scdo_mask_w1 = None
+            self.scdo_mask_w2 = None
+
+    def set_active_state_channels(self, active_state_channels):
+        if not self.scdo_enabled:
+            return
+        active = int(active_state_channels)
+        active = max(1, min(active, self.scdo_state_channels))
+        self.scdo_active_state_channels = active
+
+    def _build_scdo_mask(self, in_dim, out_dim, state_channels):
+        # SCDO enforces a zero block for state -> param couplings (src=state, dst=param).
+        # We build a per-block mask for weights shaped (num_blocks, in_dim, out_dim).
+        mask = torch.ones(self.num_blocks, in_dim, out_dim, dtype=torch.float32)
+        for block_idx in range(self.num_blocks):
+            in_start = block_idx * self.block_size
+            out_start = block_idx * self.block_size
+            for i in range(in_dim):
+                in_global = in_start + i
+                in_is_state = in_global < state_channels
+                for o in range(out_dim):
+                    out_global = out_start + o
+                    out_is_param = out_global >= state_channels
+                    if in_is_state and out_is_param:
+                        mask[block_idx, i, o] = 0.0
+        return mask
+
+    def _apply_scdo_mask(self, w, mask, active_state_channels=None):
+        if not self.scdo_enabled or mask is None:
+            return w
+        # NOTE: we currently keep active_state_channels for compatibility; mask is built for scdo_state_channels.
+        # If desired, caller may pass active_state_channels < scdo_state_channels to rebuild a tighter mask.
+        if active_state_channels is None or active_state_channels == self.scdo_state_channels:
+            mask_use = mask
+        else:
+            in_dim = w.shape[2]
+            out_dim = w.shape[3]
+            mask_use = self._build_scdo_mask(in_dim, out_dim, active_state_channels).to(device=w.device)
+        return w * mask_use.unsqueeze(0).to(dtype=w.dtype, device=w.device)
+
+    def get_scdo_reg_loss(self, eps=1e-6):
+        if not self.scdo_enabled:
+            return self.w1.new_zeros(())
+
+        active_state_channels = self.scdo_active_state_channels
+        # Apply hard constraint mask to w2 before measuring.
+        w2_masked = self._apply_scdo_mask(self.w2, self.scdo_mask_w2, active_state_channels=active_state_channels)
+        w_ss_sq = self.w2.new_zeros(())
+        w_sp_sq = self.w2.new_zeros(())
+        w_ps_sq = self.w2.new_zeros(())
+        w_pp_sq = self.w2.new_zeros(())
+        for block_idx in range(self.num_blocks):
+            start = block_idx * self.block_size
+            end = start + self.block_size
+            n_state = max(0, min(active_state_channels, end) - start)
+            if n_state == 0:
+                continue
+            n_param = self.block_size - n_state
+            w_block = w2_masked[:, block_idx]  # (2, in, out)
+            # Convert to (2, out, in) to match the paper notation W(dst, src).
+            w_block = w_block.transpose(-1, -2)
+            w_ss = w_block[:, :n_state, :n_state]
+            w_ss_sq = w_ss_sq + (w_ss ** 2).sum()
+            if n_param > 0:
+                # W_sp: param -> state (dst state, src param)
+                w_sp = w_block[:, :n_state, n_state:]
+                # W_ps: state -> param (dst param, src state)
+                w_ps = w_block[:, n_state:, :n_state]
+                # W_pp: param -> param (dst param, src param)
+                w_pp = w_block[:, n_state:, n_state:]
+                w_sp_sq = w_sp_sq + (w_sp ** 2).sum()
+                w_ps_sq = w_ps_sq + (w_ps ** 2).sum()
+                w_pp_sq = w_pp_sq + (w_pp ** 2).sum()
+        # Ratio regularizer: suppress non-ss interactions relative to ss.
+        return (w_sp_sq + w_ps_sq + w_pp_sq) / (w_ss_sq + eps)
 
     ### N, C, X, Y
     def forward(self, x, spatial_size=None):
@@ -69,27 +160,31 @@ class AFNO2D(nn.Module):
         # total_modes = H*W // 2 + 1
         kept_modes = self.modes
 
+        active_state_channels = self.scdo_active_state_channels
+        w1 = self._apply_scdo_mask(self.w1, self.scdo_mask_w1, active_state_channels=active_state_channels)
+        w2 = self._apply_scdo_mask(self.w2, self.scdo_mask_w2, active_state_channels=active_state_channels)
+
         o1_real[:, :kept_modes, :kept_modes] = self.act(
-            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].real, self.w1[0]) - \
-            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].imag, self.w1[1]) + \
+            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].real, w1[0]) - \
+            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].imag, w1[1]) + \
             self.b1[0]
         )
 
         o1_imag[:, :kept_modes, :kept_modes] = self.act(
-            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].imag, self.w1[0]) + \
-            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].real, self.w1[1]) + \
+            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].imag, w1[0]) + \
+            torch.einsum('...bi,bio->...bo', x[:, :kept_modes, :kept_modes].real, w1[1]) + \
             self.b1[1]
         )
 
         o2_real[:, :kept_modes, :kept_modes] = (
-            torch.einsum('...bi,bio->...bo', o1_real[:, :kept_modes, :kept_modes], self.w2[0]) - \
-            torch.einsum('...bi,bio->...bo', o1_imag[:, :kept_modes, :kept_modes], self.w2[1]) + \
+            torch.einsum('...bi,bio->...bo', o1_real[:, :kept_modes, :kept_modes], w2[0]) - \
+            torch.einsum('...bi,bio->...bo', o1_imag[:, :kept_modes, :kept_modes], w2[1]) + \
             self.b2[0]
         )
 
         o2_imag[:, :kept_modes, :kept_modes] = (
-            torch.einsum('...bi,bio->...bo', o1_imag[:, :kept_modes, :kept_modes], self.w2[0]) + \
-            torch.einsum('...bi,bio->...bo', o1_real[:, :kept_modes, :kept_modes], self.w2[1]) + \
+            torch.einsum('...bi,bio->...bo', o1_imag[:, :kept_modes, :kept_modes], w2[0]) + \
+            torch.einsum('...bi,bio->...bo', o1_real[:, :kept_modes, :kept_modes], w2[1]) + \
             self.b2[1]
         )
 
@@ -135,7 +230,7 @@ class Mlp(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, mixing_type = 'afno', double_skip = True, width = 32, n_blocks = 4, mlp_ratio=1., channel_first = True, modes = 32, drop=0., drop_path=0., act='gelu', h=14, w=8,):
+    def __init__(self, mixing_type = 'afno', double_skip = True, width = 32, n_blocks = 4, mlp_ratio=1., channel_first = True, modes = 32, drop=0., drop_path=0., act='gelu', h=14, w=8, scdo_state_channels=0):
         super().__init__()
         # self.norm1 = norm_layer(width)
         # self.norm1 = torch.nn.LayerNorm([width])
@@ -147,7 +242,7 @@ class Block(nn.Module):
 
         if mixing_type == "afno":
             self.filter = AFNO2D(width = width, num_blocks=n_blocks, sparsity_threshold=0.01, channel_first = channel_first, modes = modes,
-                                 hard_thresholding_fraction=1, hidden_size_factor=1, act=act)
+                                 hard_thresholding_fraction=1, hidden_size_factor=1, act=act, scdo_state_channels=scdo_state_channels)
 
         self.norm2 = torch.nn.GroupNorm(8, width)
 
@@ -244,7 +339,7 @@ class TimeAggregator(nn.Module):
 
 class DPOTNet(nn.Module):
     def __init__(self, img_size=224, patch_size=16, mixing_type = 'afno',in_channels = 1, out_channels = 4, in_timesteps = 1, out_timesteps = 1, n_blocks = 4, embed_dim = 768, out_layer_dim = 32, depth = 12, modes = 32,
-                 mlp_ratio=1., n_cls = 12, normalize=False, act='gelu', time_agg='exp_mlp'):
+                 mlp_ratio=1., n_cls = 12, normalize=False, act='gelu', time_agg='exp_mlp', scdo_state_channels=0):
         '''
 
         :param img_size: input resolution
@@ -281,6 +376,7 @@ class DPOTNet(nn.Module):
         self.normalize = normalize
         self.time_agg = time_agg
         self.n_cls = n_cls
+        self.scdo_state_channels = scdo_state_channels
 
 
         h = img_size // patch_size
@@ -291,7 +387,7 @@ class DPOTNet(nn.Module):
 
         self.blocks = nn.ModuleList([
             Block(mixing_type=mixing_type,modes=modes,
-                width=embed_dim, mlp_ratio=mlp_ratio, channel_first = True, n_blocks=n_blocks,double_skip=False, h=h, w=w,act = act)
+                width=embed_dim, mlp_ratio=mlp_ratio, channel_first = True, n_blocks=n_blocks,double_skip=False, h=h, w=w,act = act, scdo_state_channels=scdo_state_channels)
             for i in range(depth)])
 
 
@@ -418,6 +514,18 @@ class DPOTNet(nn.Module):
                     p[1].requires_grad) + ')\n'
 
         return string_repr
+
+    def get_scdo_reg_loss(self, eps=1e-6):
+        reg_loss = self.pos_embed.new_zeros(())
+        for blk in self.blocks:
+            if hasattr(blk, 'filter') and hasattr(blk.filter, 'get_scdo_reg_loss'):
+                reg_loss = reg_loss + blk.filter.get_scdo_reg_loss(eps=eps)
+        return reg_loss
+
+    def set_scdo_active_state_channels(self, active_state_channels):
+        for blk in self.blocks:
+            if hasattr(blk, 'filter') and hasattr(blk.filter, 'set_active_state_channels'):
+                blk.filter.set_active_state_channels(active_state_channels)
 
 
 

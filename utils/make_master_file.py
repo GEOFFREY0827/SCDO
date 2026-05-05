@@ -38,8 +38,8 @@ DATASET_DICT[name]['downsample'] = (1, 1)
 
 name = 'ns2d_fno_1e-3'
 DATASET_DICT[name] = {'train_path': './data/large/ns2d_1e-3_train.hdf5', 'test_path': './data/large/ns2d_1e-3_test.hdf5'}
-DATASET_DICT[name]['train_size'] = 1000
-DATASET_DICT[name]['test_size'] = 200
+DATASET_DICT[name]['train_size'] = 4500
+DATASET_DICT[name]['test_size'] = 500
 DATASET_DICT[name]['scatter_storage'] = False
 DATASET_DICT[name]['t_test'] = 20   ## predict 10 timesteps for testing
 DATASET_DICT[name]['t_in'] = 10     ## use 10 as prefix steps, not necessary used

@@ -1,6 +1,6 @@
 import sys
 import os
-sys.path.append(['.','./../'])
+sys.path.extend(['.','./../'])
 os.environ ['OMP_NUM_THREADS'] = '16'
 
 import json
@@ -69,6 +69,11 @@ def get_args():
     parser.add_argument('--n_blocks',type=int, default=8)
     parser.add_argument('--mlp_ratio', type=int, default=1)
     parser.add_argument('--out_layer_dim',type=int,default=32)
+    parser.add_argument('--scdo_state_channels', type=int, default=0, help='Enable SCDO when >0; split latent channels into state/param.')
+    parser.add_argument('--scdo_lambda', type=float, default=0.0, help='Weight for SCDO ratio regularizer.')
+    parser.add_argument('--scdo_eps', type=float, default=1e-6, help='Numerical epsilon for SCDO ratio regularizer.')
+    parser.add_argument('--scdo_auto_split', type=int, default=1, help='Auto infer state/param split from dataset names when scdo_state_channels<=0.')
+    parser.add_argument('--scdo_merge_mode', type=str, default='max', choices=['max', 'mean', 'min'], help='How to merge per-dataset state-channel estimates for mixed training.')
 
     parser.add_argument('--batch_size', type=int, default=32)
     parser.add_argument('--epochs', type=int, default=500)
@@ -95,6 +100,46 @@ def get_args():
     return args
 
 
+def infer_state_slots_for_dataset(dataset_name):
+    name = dataset_name.lower()
+    if 'ns2d_fno' in name or 'fno_nu' in name:
+        return 1
+    if 'swe' in name or 'sw2d_pda' in name:
+        return 1
+    if 'dr_pdb' in name or name.startswith('dr'):
+        return 1
+    if 'cfdbench' in name or name.startswith('cfd'):
+        return 3
+    if 'ns2d_cond_pda' in name or 'ns2d_pda' in name or 'pdearena' in name:
+        return 3
+    if 'ns2d_pdb' in name or 'cms' in name:
+        return 3
+    return 3
+
+
+def resolve_scdo_state_channels(args):
+    if args.scdo_lambda <= 0:
+        return 0
+    if args.scdo_state_channels > 0:
+        return min(args.scdo_state_channels, args.width - 1)
+    if not args.scdo_auto_split:
+        return 0
+    state_slots = [infer_state_slots_for_dataset(path) for path in args.train_paths]
+    if args.scdo_merge_mode == 'max':
+        merged_slots = max(state_slots)
+    elif args.scdo_merge_mode == 'min':
+        merged_slots = min(state_slots)
+    else:
+        merged_slots = int(round(sum(state_slots) / len(state_slots)))
+    ratio = merged_slots / 4.0
+    state_channels = int(round(args.width * ratio))
+    state_channels = max(1, min(state_channels, args.width - 1))
+    per_dataset = ", ".join([f"{p}:{s}/4" for p, s in zip(args.train_paths, state_slots)])
+    print(f"[SCDO] auto split enabled: {per_dataset}")
+    print(f"[SCDO] merge_mode={args.scdo_merge_mode}, merged={merged_slots}/4, embed_dim={args.width}, state_channels={state_channels}")
+    return state_channels
+
+
 if __name__ == "__main__":
     args = get_args()
     print(f"Current working directory: {os.getcwd()}")
@@ -113,6 +158,7 @@ if __name__ == "__main__":
     test_paths = args.test_paths
     args.data_weights = [1] * len(args.train_paths) if len(args.data_weights) == 1 else args.data_weights
     print('args',args)
+    resolved_scdo_state_channels = resolve_scdo_state_channels(args)
 
 
     train_dataset = MixedTemporalDataset(args.train_paths, args.ntrain_list, res=args.res, t_in = args.T_in, t_ar = args.T_ar, normalize=False,train=True,data_weights=args.data_weights)
@@ -127,7 +173,7 @@ if __name__ == "__main__":
     if args.model == "FNO":
         model = FNO2d(args.modes, args.modes, args.width, img_size = args.res, patch_size=args.patch_size, in_timesteps = args.T_in, out_timesteps=1,normalize=args.normalize,n_layers = args.n_layers,use_ln = args.use_ln, n_channels=train_dataset.n_channels, n_cls=len(args.train_paths)).to(device)
     elif args.model == 'DPOT':
-        model = DPOTNet(img_size=args.res, patch_size=args.patch_size, in_channels=train_dataset.n_channels, in_timesteps = args.T_in, out_timesteps = args.T_bundle, out_channels=train_dataset.n_channels, normalize=args.normalize, embed_dim=args.width, depth=args.n_layers, n_blocks = args.n_blocks, mlp_ratio=args.mlp_ratio, out_layer_dim=args.out_layer_dim, act=args.act, n_cls=len(args.train_paths)).to(device)
+        model = DPOTNet(img_size=args.res, patch_size=args.patch_size, in_channels=train_dataset.n_channels, in_timesteps = args.T_in, out_timesteps = args.T_bundle, out_channels=train_dataset.n_channels, normalize=args.normalize, embed_dim=args.width, depth=args.n_layers, n_blocks = args.n_blocks, mlp_ratio=args.mlp_ratio, out_layer_dim=args.out_layer_dim, act=args.act, n_cls=len(args.train_paths), scdo_state_channels=resolved_scdo_state_channels).to(device)
     elif args.model == 'CDPOT':
         model = CDPOTNet(img_size=args.res, patch_size=args.patch_size, in_channels=train_dataset.n_channels,in_timesteps=args.T_in, out_timesteps=args.T_bundle, out_channels=train_dataset.n_channels,normalize=args.normalize, embed_dim=args.width, modes=args.modes, depth=args.n_layers,n_blocks=args.n_blocks, mlp_ratio=args.mlp_ratio, out_layer_dim=args.out_layer_dim,act=args.act, n_cls=len(args.train_paths)).to(device)
     else:
@@ -240,7 +286,13 @@ if __name__ == "__main__":
             optimizer.zero_grad()
             # avg_loss = loss / xx.shape[0]
             # avg_loss.backward()
-            total_loss = loss + 0.0 * cls_loss
+            reg_loss = torch.zeros_like(loss)
+            if args.scdo_lambda > 0:
+                if hasattr(model, 'get_scdo_reg_loss'):
+                    reg_loss = model.get_scdo_reg_loss(eps=args.scdo_eps)
+                elif hasattr(model, 'module') and hasattr(model.module, 'get_scdo_reg_loss'):
+                    reg_loss = model.module.get_scdo_reg_loss(eps=args.scdo_eps)
+            total_loss = loss + args.scdo_lambda * reg_loss
             accelerator.backward(total_loss)
             # total_loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -253,6 +305,8 @@ if __name__ == "__main__":
             if args.use_writer:
                 writer.add_scalar("train_loss_step", loss.item()/(xx.shape[0] * yy.shape[-2] / args.T_bundle), iter)
                 writer.add_scalar("train_loss_full", l2_full / xx.shape[0], iter)
+                if args.scdo_lambda > 0:
+                    writer.add_scalar("train_scdo_reg", reg_loss.item(), iter)
 
                 ## reset model
                 if loss.item() > 10 * loss_previous : # or (ep > 50 and l2_full / xx.shape[0] > 0.9):

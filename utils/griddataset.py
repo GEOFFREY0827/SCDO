@@ -59,6 +59,9 @@ class MixedTemporalDataset(Dataset):
         self.downsamples = [DATASET_DICT[name]['downsample'] for name in self.data_names]
         # self.n_channels = MixedTemporalDataset._num_channels
         self.n_channels = max([DATASET_DICT[name]['n_channels'] for name in self.data_names]) if n_channels is None else n_channels
+        # Optional: per-dataset 4-channel permutation (for semantics-aware channel ordering).
+        # When set, should be a list of length num_datasets. Each entry is a list of 4 indices.
+        self.channel_perm4_list = None
 
         self.data_files = []
         for name in self.data_names:
@@ -169,6 +172,15 @@ class MixedTemporalDataset(Dataset):
         ### downsample
         if self.downsamples[dataset_idx] != (1, 1):
             x, y = x[::self.downsamples[dataset_idx][0],::self.downsamples[dataset_idx][1]], y[::self.downsamples[dataset_idx][0],::self.downsamples[dataset_idx][1]]
+
+        # Apply optional 4-channel permutation after padding/slicing.
+        if self.channel_perm4_list is not None:
+            perm4 = self.channel_perm4_list[dataset_idx]
+            if perm4 is not None and self.n_channels >= 4:
+                idxs = list(perm4) + list(range(4, self.n_channels))
+                x = x[..., idxs]
+                y = y[..., idxs]
+                msk = msk[..., idxs]
 
         idx_cls = torch.LongTensor([dataset_idx])   #TODO(hzk): now return relative idx in given datasets, finally we need global idx
         return x, y, msk, idx_cls
